@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { answer, carried, config, normalizeIp, pickFormat, sign } from '../server.mjs'
+import { answer, carried, config, manifest, normalizeIp, pickFormat, sign } from '../server.mjs'
 
 const cfg = { ...config({ MYIP_KEY: 'k' }), footerUrl: '' }
 const ask = (path, remote, extra = {}) =>
@@ -78,4 +78,26 @@ test('clientAddress prefers the first X-Forwarded-For entry (c0mpute gateway)', 
   assert.equal(clientAddress({ 'x-forwarded-for': '203.0.113.7, 127.0.0.1' }, '127.0.0.1'), '203.0.113.7')
   assert.equal(clientAddress({ 'x-real-ip': '198.51.100.2' }, '127.0.0.1'), '198.51.100.2')
   assert.equal(clientAddress({}, '::ffff:192.0.2.1'), '::ffff:192.0.2.1')
+})
+
+test('installable: the page links a manifest with a name, 192 and 512 icons and standalone display', async () => {
+  const cfg = config({ MYIP_KEY: 'k' })
+  const page = await answer({ url: new URL('http://x/'), accept: 'text/html', remote: '1.2.3.4', hostHeader: cfg.host }, cfg)
+  assert.match(page.body, /<link rel="manifest" href="\/manifest.webmanifest">/)
+  const m = await answer({ url: new URL('http://x/manifest.webmanifest'), accept: '', remote: '1.2.3.4' }, cfg)
+  assert.equal(m.status, 200)
+  assert.equal(m.headers['content-type'], 'application/manifest+json')
+  const j = JSON.parse(m.body)
+  assert.deepEqual(j, manifest())
+  assert.equal(j.display, 'standalone')
+  assert.ok(j.name && j.short_name)
+  for (const size of ['192x192', '512x512']) {
+    const icon = j.icons.find((i) => i.sizes === size && i.type === 'image/png')
+    const r = await answer({ url: new URL(`http://x${icon.src}`), accept: '', remote: '1.2.3.4' }, cfg)
+    assert.equal(r.status, 200)
+    assert.equal(r.headers['content-type'], 'image/png')
+    // the PNG really is that size (IHDR width/height)
+    const w = r.body.readUInt32BE(16), h = r.body.readUInt32BE(20)
+    assert.equal(`${w}x${h}`, size)
+  }
 })

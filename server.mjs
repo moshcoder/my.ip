@@ -115,6 +115,8 @@ export function page(r, cfg, foot = '') {
   const known = JSON.stringify({ ipv4: r.ipv4, ipv6: r.ipv6 }).replace(/</g, '\\u003c')
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>my.ip</title><meta name="description" content="Your public IPv4 and IPv6 in one answer. curl -L ${esc(cfg.host)}">
+<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#070806">
+<link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="apple-touch-icon" href="/icon-192.png">
 <style>
 :root{--bg:#f6f7f2;--fg:#151812;--mute:#5d6655;--line:#d5dacb;--accent:#3d7a00;--card:#fff}
 @media (prefers-color-scheme:dark){:root{--bg:#070806;--fg:#edf2e4;--mute:#97a18b;--line:#273021;--accent:#a6ff1a;--card:#0f120d}}
@@ -147,6 +149,37 @@ ${ringRow}${foot}
 </body></html>`
 }
 
+// ── installable web app (PWA): manifest + icons ─────────────────────────────
+
+const asset = (name) => { try { return readFileSync(new URL(`./public/${name}`, import.meta.url)) } catch { return null } }
+const ASSETS = {
+  '/icon.svg': ['image/svg+xml', asset('icon.svg')],
+  '/icon-192.png': ['image/png', asset('icon-192.png')],
+  '/icon-512.png': ['image/png', asset('icon-512.png')],
+}
+
+/** The web app manifest: installable as its own window (store listings check these fields). */
+export function manifest() {
+  return {
+    name: 'my.ip',
+    short_name: 'my.ip',
+    description: 'Your public IPv4 and IPv6 in one answer.',
+    id: '/',
+    start_url: '/',
+    scope: '/',
+    display: 'standalone',
+    background_color: '#070806',
+    theme_color: '#070806',
+    categories: ['utilities', 'developer tools'],
+    icons: [
+      { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+      { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+      { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+      { src: '/icon.svg', sizes: 'any', type: 'image/svg+xml' },
+    ],
+  }
+}
+
 /** Answer one request. `remote` is the visitor's address as nginx saw it. */
 export async function answer({ url, accept, remote, hostHeader }, cfg, now = Date.now()) {
   const headers = {
@@ -155,6 +188,14 @@ export async function answer({ url, accept, remote, hostHeader }, cfg, now = Dat
     vary: 'accept',
   }
   if (url.pathname === '/health') return { status: 200, headers: { ...headers, 'content-type': 'text/plain' }, body: 'ok\n' }
+  const cached = { 'access-control-allow-origin': '*', 'cache-control': 'public, max-age=86400' }
+  if (url.pathname === '/manifest.webmanifest') {
+    return { status: 200, headers: { ...cached, 'content-type': 'application/manifest+json' }, body: JSON.stringify(manifest(), null, 2) }
+  }
+  if (ASSETS[url.pathname]?.[1]) {
+    const [type, bytes] = ASSETS[url.pathname]
+    return { status: 200, headers: { ...cached, 'content-type': type }, body: bytes }
+  }
   if (!['/', '/json', '/text'].includes(url.pathname)) {
     return { status: 404, headers: { ...headers, 'content-type': 'text/plain' }, body: 'not found\n' }
   }
