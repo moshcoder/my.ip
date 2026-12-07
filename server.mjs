@@ -18,6 +18,8 @@ import { createServer } from 'node:http'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { isIPv4, isIPv6 } from 'node:net'
 import { readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+import { describe, openGeo } from './geo.mjs'
 
 const SIGNED_FOR_MS = 60_000
 
@@ -32,6 +34,8 @@ export function config(env = process.env) {
     // Lost on restart if unset, which only voids redirects already in flight.
     key: env.MYIP_KEY || randomBytes(32).toString('hex'),
     footerUrl: env.MYIP_FOOTER_URL ?? 'https://pit.world/snippets/footer.html?site=my.ip',
+    // Where the .mmdb databases live (scripts/fetch-geo.sh). serve() opens them into cfg.geo.
+    geoDir: env.MYIP_GEO_DIR ? pathToFileURL(`${env.MYIP_GEO_DIR}/`) : new URL('./data/', import.meta.url),
   }
 }
 
@@ -88,7 +92,7 @@ export function pickFormat(url, accept = '') {
 }
 
 export const asText = (r) => `v4: ${r.ipv4 ?? 'none'}\nv6: ${r.ipv6 ?? 'none'}\n`
-export const asJson = (r) => JSON.stringify({ ip: r.ip, ipv4: r.ipv4, ipv6: r.ipv6 }) + '\n'
+export const asJson = (r) => JSON.stringify({ ip: r.ip, ipv4: r.ipv4, ipv6: r.ipv6, geo: r.geo ?? null }) + '\n'
 
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
 
@@ -113,6 +117,7 @@ async function footer(cfg) {
 
 export function page(r, cfg, foot = '') {
   const known = JSON.stringify({ ipv4: r.ipv4, ipv6: r.ipv6 }).replace(/</g, '\\u003c')
+  const where = describe(r.geo)
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>my.ip</title><meta name="description" content="Your public IPv4 and IPv6 in one answer. curl -L ${esc(cfg.host)}">
 <link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#070806">
@@ -126,20 +131,24 @@ main{max-width:720px;margin:0 auto;padding:10vh 16px 48px}h1{color:var(--accent)
 .ip b{color:var(--mute);font-weight:400}.ip code{font-size:1.15rem;overflow-wrap:anywhere}
 button{font:inherit;font-size:.85rem;background:none;color:var(--accent);border:1px solid var(--line);border-radius:6px;padding:4px 10px;cursor:pointer}
 pre{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;color:var(--mute)}
-p{color:var(--mute)}
+p{color:var(--mute)}a{color:var(--accent)}#where{color:var(--fg);min-height:1.5em;margin:14px 2px}small{color:var(--mute)}
 </style></head><body><main>
 <h1>my.ip</h1>
 <div class="ip"><b>v4</b><code id="v4">${esc(r.ipv4 ?? 'checking…')}</code><button data-copy="v4">copy</button></div>
 <div class="ip"><b>v6</b><code id="v6">${esc(r.ipv6 ?? 'checking…')}</code><button data-copy="v6">copy</button></div>
+<p id="where">${esc(where)}</p>
 <p>Both addresses, one answer. Add both to an allowlist: a dual-stack machine often connects over v6.</p>
 <pre>curl -L ${esc(cfg.host)}                # v4: … / v6: …
 curl -L '${esc(cfg.host)}/?format=json' # {"ip":…,"ipv4":…,"ipv6":…}
 curl ${esc(cfg.v4Host)}              # v4 only
-curl ${esc(cfg.v6Host)}              # v6 only</pre>
+curl ${esc(cfg.v6Host)}              # v6 only
+curl ${esc(cfg.host)}/ip/8.8.8.8        # where any address is: country, city, ASN</pre>
+<p><small>Location is approximate, from the network the address belongs to. <a href="https://db-ip.com">IP Geolocation by DB-IP</a>.</small></p>
 </main>
 <script>
 const known=${known};
-const ask=async(h)=>{try{const r=await fetch('https://'+h+'/?format=json',{cache:'no-store'});return (await r.json()).ip}catch{return null}};
+const say=(g)=>g?[[g.city,g.region,g.country].filter(Boolean).join(', '),g.asn?'AS'+g.asn+(g.org?' '+g.org:''):''].filter(Boolean).join(' \u00b7 '):'';
+const ask=async(h)=>{try{const r=await fetch('https://'+h+'/?format=json',{cache:'no-store'});const j=await r.json();const w=say(j.geo);if(w)document.getElementById('where').textContent=w;return j.ip}catch{return null}};
 const show=(id,v)=>{document.getElementById(id).textContent=v||'none'};
 ask(${JSON.stringify(cfg.v4Host)}).then(v=>show('v4',v||known.ipv4));
 ask(${JSON.stringify(cfg.v6Host)}).then(v=>show('v6',v||known.ipv6));
@@ -196,6 +205,19 @@ export async function answer({ url, accept, remote, hostHeader }, cfg, now = Dat
     const [type, bytes] = ASSETS[url.pathname]
     return { status: 200, headers: { ...cached, 'content-type': type }, body: bytes }
   }
+  // Where any address is: /ip/8.8.8.8 (JSON; ?format=text for one line).
+  if (url.pathname.startsWith('/ip/')) {
+    let asked = null
+    try { asked = normalizeIp(decodeURIComponent(url.pathname.slice(4))) } catch {}
+    if (!asked) {
+      return { status: 400, headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ error: 'not an IPv4 or IPv6 address' }) + '\n' }
+    }
+    const geo = cfg.geo?.lookup(asked) ?? null
+    if (url.searchParams.get('format') === 'text') {
+      return { status: 200, headers: { ...headers, 'content-type': 'text/plain; charset=utf-8' }, body: `${describe(geo) || 'unknown'}\n` }
+    }
+    return { status: 200, headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ ip: asked, geo }) + '\n' }
+  }
   if (!['/', '/json', '/text'].includes(url.pathname)) {
     return { status: 404, headers: { ...headers, 'content-type': 'text/plain' }, body: 'not found\n' }
   }
@@ -204,6 +226,7 @@ export async function answer({ url, accept, remote, hostHeader }, cfg, now = Dat
   const fam = family(ip)
   const r = { ip, ipv4: fam === 4 ? ip : null, ipv6: fam === 6 ? ip : null, ...carried(cfg.key, url.searchParams, now) }
   r[`ipv${fam}`] = ip // the connection itself always wins over anything carried
+  r.geo = cfg.geo?.lookup(ip) ?? null // of `ip`, the address this request came from
   const fmt = pickFormat(url, accept)
   const host = String(hostHeader || '').split(':')[0].toLowerCase()
   const singleFamily = host === cfg.v4Host || host === cfg.v6Host
@@ -229,6 +252,8 @@ export async function answer({ url, accept, remote, hostHeader }, cfg, now = Dat
 }
 
 export function serve(cfg = config()) {
+  cfg.geo ??= openGeo(cfg.geoDir)
+  console.log(cfg.geo.ready ? `geo: DB-IP Lite ${cfg.geo.built}` : 'geo: no databases in data/ (run scripts/fetch-geo.sh); answering geo: null')
   const server = createServer(async (req, res) => {
     try {
       const url = new URL(req.url || '/', `http://${cfg.host}`)

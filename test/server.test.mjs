@@ -24,11 +24,11 @@ test('v6 visitor on the dual host is sent to the v4 host with a signed v6', asyn
   const next = new URL(r.headers.location)
   assert.equal(next.host, '4.my.ip.pit.world')
   assert.equal(next.searchParams.get('format'), 'json')
-  assert.deepEqual(JSON.parse(r.body), { ip: '2a0e:97c0:3ea:3a7::1', ipv4: null, ipv6: '2a0e:97c0:3ea:3a7::1' })
+  assert.deepEqual(JSON.parse(r.body), { ip: '2a0e:97c0:3ea:3a7::1', ipv4: null, ipv6: '2a0e:97c0:3ea:3a7::1', geo: null })
 
   const merged = await ask(next.pathname + next.search, '2.56.246.141', { hostHeader: '4.my.ip.pit.world' })
   assert.equal(merged.status, 200)
-  assert.deepEqual(JSON.parse(merged.body), { ip: '2.56.246.141', ipv4: '2.56.246.141', ipv6: '2a0e:97c0:3ea:3a7::1' })
+  assert.deepEqual(JSON.parse(merged.body), { ip: '2.56.246.141', ipv4: '2.56.246.141', ipv6: '2a0e:97c0:3ea:3a7::1', geo: null })
 })
 
 test('single-family hosts never redirect', async () => {
@@ -100,4 +100,57 @@ test('installable: the page links a manifest with a name, 192 and 512 icons and 
     const w = r.body.readUInt32BE(16), h = r.body.readUInt32BE(20)
     assert.equal(`${w}x${h}`, size)
   }
+})
+
+// ── geo: where an address is ────────────────────────────────────────────────
+
+const place = { country: 'United States', country_code: 'US', region: 'New York', city: 'Buffalo', latitude: 42.8864, longitude: -78.8784, asn: 36352, org: 'HostPapa' }
+const geoCfg = { ...cfg, geo: { ready: true, lookup: (ip) => (ip === '23.95.228.174' ? place : null) } }
+const askGeo = (path, remote, accept = '') =>
+  answer({ url: new URL(path, 'http://x'), accept, remote, hostHeader: 'my.ip.pit.world' }, geoCfg)
+
+test('json carries geo for the connecting address; text stays two lines', async () => {
+  const j = JSON.parse((await askGeo('/?format=json', '23.95.228.174')).body)
+  assert.deepEqual(j, { ip: '23.95.228.174', ipv4: '23.95.228.174', ipv6: null, geo: place })
+  assert.equal((await askGeo('/', '23.95.228.174')).body, 'v4: 23.95.228.174\nv6: none\n')
+  assert.equal(JSON.parse((await askGeo('/json', '10.0.0.1')).body).geo, null)
+})
+
+test('/ip/<address> looks up any address, and refuses what is not one', async () => {
+  const r = await askGeo('/ip/23.95.228.174', '9.9.9.9')
+  assert.equal(r.status, 200)
+  assert.deepEqual(JSON.parse(r.body), { ip: '23.95.228.174', geo: place })
+  assert.equal((await askGeo('/ip/23.95.228.174?format=text', '9.9.9.9')).body, 'Buffalo, New York, United States · AS36352 HostPapa\n')
+  assert.deepEqual(JSON.parse((await askGeo('/ip/2A0E%3A%3A1', '9.9.9.9')).body), { ip: '2a0e::1', geo: null })
+  for (const bad of ['/ip/', '/ip/nope', '/ip/1.2.3.4/x', '/ip/%zz']) assert.equal((await askGeo(bad, '9.9.9.9')).status, 400)
+})
+
+test('the page shows the place, escaped, and credits DB-IP', async () => {
+  const evil = { ...geoCfg, geo: { lookup: () => ({ ...place, city: '<b>x' }) } }
+  const r = await answer({ url: new URL('http://x/'), accept: 'text/html', remote: '23.95.228.174', hostHeader: 'my.ip.pit.world' }, evil)
+  assert.match(r.body, /<p id="where">&#60;b&#62;x, New York, United States · AS36352 HostPapa<\/p>/)
+  assert.match(r.body, /href="https:\/\/db-ip\.com"/)
+})
+
+test('mmdb reader: address bytes, and a tree built by hand', async () => {
+  const { ipBytes, Mmdb, shape, describe } = await import('../geo.mjs')
+  assert.deepEqual([...ipBytes('1.2.3.4')], [1, 2, 3, 4])
+  assert.deepEqual([...ipBytes('2a0e::1')], [0x2a, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+  assert.deepEqual([...ipBytes('::ffff:1.2.3.4')].slice(10), [0xff, 0xff, 1, 2, 3, 4])
+  assert.equal(ipBytes('nope'), null)
+
+  // One-node IPv4 tree, 24-bit records: 0.0.0.0/1 has no data, 128.0.0.0/1 -> {"a":"hi"}.
+  const str = (s) => Buffer.concat([Buffer.from([0x40 | s.length]), Buffer.from(s)])
+  const u = (n) => (n < 256 ? Buffer.from([0xa1, n]) : Buffer.from([0xa2, n >> 8, n & 255])) // uint16
+  const map = (o) => Buffer.concat([Buffer.from([0xe0 | Object.keys(o).length]), ...Object.entries(o).flatMap(([k, v]) => [str(k), v])])
+  const tree = Buffer.from([0, 0, 1, 0, 0, 1 + 16]) // left: "no data" (== node_count), right: data offset 0
+  const data = map({ a: str('hi') })
+  const meta = map({ node_count: u(1), record_size: u(24), ip_version: u(4) })
+  const db = new Mmdb(Buffer.concat([tree, Buffer.alloc(16), data, Buffer.from('\xab\xcd\xefMaxMind.com', 'latin1'), meta]))
+  assert.deepEqual(db.get('200.1.2.3'), { a: 'hi' })
+  assert.equal(db.get('10.1.2.3'), null)
+  assert.equal(db.get('2a0e::1'), null)
+
+  assert.equal(shape(null, null), null)
+  assert.equal(describe(shape({ country: { iso_code: 'US', names: { en: 'United States' } } }, { autonomous_system_number: 1 })), 'United States · AS1')
 })
