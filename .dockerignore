@@ -1,3 +1,6 @@
 .git
 test
 deploy
+.claude
+scripts
+data/*.gz
