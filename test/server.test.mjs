@@ -132,6 +132,15 @@ test('the page shows the place, escaped, and credits DB-IP', async () => {
   assert.match(r.body, /href="https:\/\/db-ip\.com"/)
 })
 
+test('the page carries the shared footer once: ring links in the HTML, embed.js to follow releases', async () => {
+  const r = await answer({ url: new URL('http://x/'), accept: 'text/html', remote: '9.9.9.9', hostHeader: 'my.ip.pit.world' }, cfg)
+  assert.equal(r.body.match(/data-pfs-footer="/g).length, 1)
+  assert.match(r.body, /ring\/profullstack\/next/)
+  assert.match(r.body, /pfs-footer__dirs/)
+  assert.match(r.body, /<div data-profullstack-footer data-site="https:\/\/my\.ip\.pit\.world\/"/)
+  assert.match(r.body, /@profullstack\/footer@latest\/src\/embed\.js/)
+})
+
 test('mmdb reader: address bytes, and a tree built by hand', async () => {
   const { ipBytes, Mmdb, shape, describe } = await import('../geo.mjs')
   assert.deepEqual([...ipBytes('1.2.3.4')], [1, 2, 3, 4])
